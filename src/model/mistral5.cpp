@@ -1,5 +1,6 @@
 #include "model/mistral5_kernels.h"
 #include "model/mistral5.h"
+#include "model/mistral5_tools.h"
 #include "model/mistral5_oq.h"
 #include "model/sampler.h"
 #include <cstring>
@@ -517,9 +518,12 @@ void Mistral5::encode_prefill(Encoder& e, Seq& s, int pos, int rows, const Sampl
   linear(e, "lm_head", input.view((rows - 1) * 3072 * 4, 3072 * 4), logits_, 1, 3072, vocab());
   enc_token_suppression(e, s, logits_, 1, vocab(), vocab());
   enc_logit_mask(e, s, logits_, 1, vocab(), vocab());
+  mistral5::mask_tools(e, s, logits_, pos + rows - 1, 1, false);
   if (sp.min_p > 0 && sp.temperature > 0)
     run(e, "m5_min_p", 1, 1, 1024, {logits_}, sp.temperature * std::log(sp.min_p));
-  if (race && sp.temperature > 0 && sp.top_k == 0 && sp.top_p == 1)
+  if (sp.temperature <= 0)
+    mistral5::greedy(e, logits_, raw, s.tok, pos + rows, 1);
+  else if (race && sp.top_k == 0 && sp.top_p == 1)
     sample_race(e, logits_, s.tok, pos + rows, 1, sp, step);
   else
     enc_sample_full(e, logits_, vocab(), s.tok, pos + rows, prob, sp, step);
@@ -577,8 +581,7 @@ void Mistral5::draft(Encoder& e, Seq& s, int pos, int rows, bool predict, int ba
   run(e, grouped_head ? "m5_vocab1" : "m5_affine", grouped_head ? candidates / 4 : candidates, 1, 32,
       {ffn, weight("lm_head.weight"), weight("lm_head.scales"), weight("lm_head.biases"), draft_logits},
       Pair5{vocab(), 3072});
-  run(e, "m5_peak", 8192, 1, 32, {draft_logits, raw}, 0);
-  run(e, "m5_argmax", 1, 1, 1024, {raw, s.tok}, pos + rows + 1);
+  mistral5::greedy(e, draft_logits, raw, s.tok, pos + rows + 1, 1);
 }
 
 // Only the drafter may use a shorter history. Start its cache afresh on
@@ -661,9 +664,12 @@ int Mistral5::verify(Seq& s, int pos, const SamplingParams& sp, uint32_t step, i
   run(e, "copy_u32", 3 * rows, 1, 256, {input, s.mtp_vc}, 768u * rows);
   linear(e, "lm_head", input, logits_, rows, 3072, vocab());
   enc_token_suppression(e, s, logits_, rows, vocab(), vocab());
+  mistral5::mask_tools(e, s, logits_, pos, rows, siblings);
   if (sp.min_p > 0 && sp.temperature > 0)
     run(e, "m5_min_p", rows, 1, 1024, {logits_}, sp.temperature * std::log(sp.min_p));
-  if (coupled) {
+  if (sp.temperature <= 0) {
+    mistral5::greedy(e, logits_, raw, verified, 0, rows);
+  } else if (coupled) {
     sample_race(e, logits_, verified, 0, siblings ? 2 : rows, sp, step);
     if (siblings) sample_race(e, logits_.view(2 * vocab() * 4, vocab() * 4), verified, 2, 1, sp, step + 1);
   } else
@@ -680,6 +686,7 @@ int Mistral5::verify(Seq& s, int pos, const SamplingParams& sp, uint32_t step, i
     alternate = target != 2 && target == s.tokens()[pos + 2];
     s.tokens()[pos + 1] = target;
     if (alternate) {
+      mistral5::keep_sibling(s, pos);
       rewind_second(s);
       for (int i = 0; i < 8; ++i) {
         auto dst = s.kc[i].as<char>() + size_t(pos + 1) * 1280;

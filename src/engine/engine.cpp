@@ -10,6 +10,7 @@
 #include "engine/tool_args.h"
 #include "model/flint_kv.h"
 #include "model/mistral5.h"
+#include "model/mistral5_tools.h"
 #include "model/hy4_flash.h"
 #include "model/inkling2.h"
 #include "model/kv_grow.h"
@@ -3232,7 +3233,26 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
     return res;
   }
   // the reply starts inside the reasoning (the prompt ends with the think tag)
-  const bool think = prompt_opens_thinking(text);
+  const bool think = prompt_opens_thinking(text) || (m5_ && !prompt.empty() && prompt.back() == think_open_);
+  const ojson call_tools = r.call_tools();  // Include tools deferred to earlier messages.
+  std::vector<uint32_t> nano_table;
+  if (m5_) {
+    try {
+      std::vector<std::string> names;
+      for (const auto& tool : call_tools) {
+        const auto& f = tool.contains("function") ? tool.at("function") : tool;
+        if (!f.is_object() || !f.contains("name") || !f.at("name").is_string())
+          throw std::invalid_argument("Mistral function tool needs a name");
+        names.push_back(f.at("name").get<std::string>());
+      }
+      nano_table = mistral5::tool_table(tok_, names, n, think);
+    } catch (const std::invalid_argument& ex) {
+      res.finish_reason = "error";
+      res.invalid_request = true;
+      res.error = ex.what();
+      return res;
+    }
+  }
   res.thinking_level = request_thinking_level(r, think);
   // Structured output: the grammar's matcher on this model's vocabulary (the vocabulary's trie is built by the first
   // such request, here, before the GPU turn). The grammar holds the reply from its first token, or after </think>.
@@ -3343,6 +3363,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   if (r.live) r.live->slot.store(int(&slot - slots_.data()), std::memory_order_relaxed);
   const double t_turn = now_ms();
   Seq& s = *slot.seq;
+  if (m5_) mistral5::set_tools(s, nano_table);
   slot.last_used = ++clock_;
   ++slot.gen;
 
@@ -4113,8 +4134,6 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
     const char* v = getenv("NI_THINK_TOOLCALLS");
     return !(v && v[0] == '0' && v[1] == 0);
   }();
-  // The tools a call may name: the deferred ones too, which the model calls from their definitions in the conversation
-  const ojson call_tools = r.call_tools();
   // (Nemotron-H, Dory and Flint: the whitespace before </think> stays in the reasoning, as their templates render
   // returned turns, unless the template writes a newline of its own there: think_ws_; the Nano 9B v2's tags as text;
   // Flint's calls in GLM's markup)
