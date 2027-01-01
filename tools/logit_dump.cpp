@@ -6,7 +6,7 @@
 //              [--verify-rows N] [--list-paths]
 //
 // --list-paths prints the paths this model has, comma-separated, and exits: step,verify,batch; step,verify for Flint
-// and Qwen3.8-Flash-Next's layout (under any model_type src/model/qwen4_config.cpp maps to it); step for Dory, and
+// and Qwen3.8-Flash-Next's layout (under any model_type src/model/qwen4_config.cpp maps to it); step for Nano, Inkling-2 and Dory, and
 // step,verify with --loop-kv per-loop. It reads config.json alone (no GPU, no lock, no out_dir made):
 // tools/logit_floor.py takes its paths from it, so a model under a new name gets its layout's.
 //
@@ -49,6 +49,7 @@
 #include "model/dory.h"
 #include "model/flint.h"
 #include "model/inkling2.h"
+#include "model/mistral5.h"
 #include "model/kflash_budget.h"
 #include "model/nemotron_h.h"
 #include "model/qwen35.h"
@@ -238,7 +239,7 @@ int main(int argc, char** argv) {
     LoopKv kv = LoopKv::last_loop;
     if (!loop_kv.empty() && !parse_loop_kv(loop_kv, &kv)) fatal("--loop-kv: last-loop or per-loop");
     const char* has = Qwen4Exp::is_model(dir) || Flint::is_model(dir) ? "step,verify"
-                      : Inkling2::is_model(dir)                       ? "step"
+                      : Inkling2::is_model(dir) || Mistral5::is_model(dir) ? "step"
                       : Dory::is_model(dir) ? (kv == LoopKv::per_loop ? "step,verify" : "step")
                                             : "step,verify,batch";
     printf("%s\n", has);
@@ -290,6 +291,7 @@ int main(int argc, char** argv) {
   NemotronH* nh = nullptr;
   Dory* dory = nullptr;
   Inkling2* ink2 = nullptr;
+  Mistral5* nano = nullptr;
   Flint* fl = nullptr;
   if (Qwen4Exp::is_model(dir)) {
     // the default memory budget, not the engine's (which sets its slots' state and KV apart): a Q2_0 pack's expert
@@ -309,6 +311,11 @@ int main(int argc, char** argv) {
     auto m = std::make_unique<Dory>(dir, chunk, loops, kv);
     dory = m.get();
     model = std::move(m);
+  } else if (Mistral5::is_model(dir)) {
+    if (paths != std::vector<std::string>{"step"}) fatal("Mistral 5 Nano logit dump supports --paths step only");
+    auto m = std::make_unique<Mistral5>(dir);
+    nano = m.get();
+    model = std::move(m);
   } else if (Inkling2::is_model(dir)) {
     auto m = std::make_unique<Inkling2>(dir, chunk);
     ink2 = m.get();
@@ -325,6 +332,7 @@ int main(int argc, char** argv) {
   Model& m = *model;
   const int V = m.vocab();
   auto logits = [&]() -> const float* {
+    if (nano) return nano->logits().as<float>();
     return q ? q->logits() : nh ? nh->logits() : fl ? fl->logits() : ink2 ? ink2->logits() : dory->logits();
   };
   auto begin_pass = [&] { return m.grouped_passes() ? g.begin_grouped() : g.begin(); };

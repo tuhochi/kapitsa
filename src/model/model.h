@@ -42,6 +42,7 @@ struct Seq {
   int n_back = 0;
   int pend_pos = 0;                // position of the first pending row (Nemotron-H)
   int pend_half = 0;               // which half of pend_qkv holds the pending rows (Nemotron-H: 2 x 8 rows)
+  uint8_t nano_hits = 0;  // Recent first-choice matches, reset at each MTP warmup.
   Buffer mtp_kc, mtp_vc;           // MTP head's attention cache (positions = trunk positions)
   // Qwen3.8-Flash-Next: per attention layer (and the MTP head's) the sparse-attention indexer's raw index keys
   // (half [cap, 128]) and block keys (bf16 [cap / 4, 128]), grown with the KV cache; the n-gram embedding's conv
@@ -100,6 +101,7 @@ struct SamplingParams {
   float top_p = 1.0f;
   int top_k = 20;
   uint32_t seed = 0;
+  float min_p = 0.f;
 };
 
 // What a model needs, from its headers only (no weights read): for fit checks before loading and `kapitsa

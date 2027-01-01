@@ -71,6 +71,7 @@ def main():
              "step,verify"),
             ("flash-next text_config", {"text_config": {"model_type": "qwen4_exp_text"}}, [], "step,verify"),
             ("flint", {"model_type": "flint"}, [], "step,verify"),
+            ("mistral5", {"model_type": "mistral_large5"}, [], "step"),
             ("dory", {"model_type": "dory"}, [], "step"),
             ("dory per-loop", {"model_type": "dory"}, ["--loop-kv", "per-loop"], "step,verify"),
             ("nemotron-h", {"model_type": "nemotron_h"}, [], "step,verify,batch"),
