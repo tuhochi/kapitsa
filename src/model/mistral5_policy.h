@@ -43,6 +43,7 @@ struct KernelPolicy {
   bool bundle = flag("NI_M5_BUNDLE", false);
   bool index1 = flag("NI_M5_INDEX1", false);
   bool index_short = flag("NI_M5_INDEX_SHORT", false);
+  bool cache_slots = flag("NI_M5_CACHE_SLOTS", false);
   bool serial_select = flag("NI_M5_SERIAL_SELECT", false);
   bool heads = flag("NI_M5_HEADS", false);
   int chunk = chunk_size();

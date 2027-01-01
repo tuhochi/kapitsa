@@ -62,7 +62,7 @@ kernel void m5_group_list(device const uint* ids, device uint4* bundles, device 
 
 // One SIMD group reconstructs 32 x 64 coefficients, sharing the tile
 // across batches of eight routed tokens in the original slot order.
-template<uint W,uint B=1,uint G=1,bool Fast=false,typename T=float>
+template<uint W,uint B=1,uint G=1,bool Fast=false,typename T=float,bool Cache=false>
 inline void m5_gather(device const uint4* weights, device const float* x, device float* out,
                       device const uint* ids, device const uint* list, constant uint2& s,
                       uint l, uint2 g, threadgroup T* tile) {
@@ -76,6 +76,9 @@ inline void m5_gather(device const uint4* weights, device const float* x, device
   simdgroup_float8x8 acc[B][4];
   for(uint u=0;u<B;u++) for(uint j=0;j<4;j++) acc[u][j]=simdgroup_float8x8(0);
   float sum[B]={};
+  // Each lane uses the same routed slots across all input tiles.
+  uint slot_ids[B];
+  if(Cache) for(uint u=0;u<B;u++) slot_ids[u]=slots[u*8+r];
   for(uint col=0;col<k;col+=64) {
     uint base=col&~511u, count=min(32u,(k-base)/16);
     device const uint4* t=weights+(((expert*n+row)/16+l/16)*(k/16)+base/16)*(W/4)+(col-base)/16+l%4;
@@ -118,7 +121,7 @@ inline void m5_gather(device const uint4* weights, device const float* x, device
       simdgroup_matrix<T,8,8> a[B];
       #pragma unroll
       for(uint u=0;u<B;u++){
-        uint slot=slots[u*8+r];
+        uint slot=Cache?slot_ids[u]:slots[u*8+r];
         float2 v=slot==0xffffffffu?float2(0):((device const float2*)x)[(slot*k+col+h+c)/2];
         if(sizeof(T)==2) sum[u]+=v.x+v.y;
         a[u].thread_elements()[0]=v.x;
@@ -133,7 +136,7 @@ inline void m5_gather(device const uint4* weights, device const float* x, device
     }
   }
   for(uint u=0;u<B;u++){
-    uint slot=slots[u*8+r];
+    uint slot=Cache?slot_ids[u]:slots[u*8+r];
     float bias=0;
     if(sizeof(T)==2) {
       // Four lanes per row account for the fractional zero point.
@@ -442,6 +445,20 @@ kernel void m5_center32_30(device const uint4* weights, device const float* x, d
                          uint tid [[thread_index_in_threadgroup]], uint2 gid [[threadgroup_position_in_grid]]) {
   threadgroup half tile[32*68];
   m5_gather<24,2,2,true,half>(weights,x,out,ids,list,shape,tid,gid,tile);
+}
+
+kernel void m5_cached32_25(device const uint4* weights, device const float* x, device float* out,
+                         device const uint* ids, device const uint* list, constant uint2& shape,
+                         uint tid [[thread_index_in_threadgroup]], uint2 gid [[threadgroup_position_in_grid]]) {
+  threadgroup half tile[32*68];
+  m5_gather<20,2,2,true,half,true>(weights,x,out,ids,list,shape,tid,gid,tile);
+}
+
+kernel void m5_cached32_30(device const uint4* weights, device const float* x, device float* out,
+                         device const uint* ids, device const uint* list, constant uint2& shape,
+                         uint tid [[thread_index_in_threadgroup]], uint2 gid [[threadgroup_position_in_grid]]) {
+  threadgroup half tile[32*68];
+  m5_gather<24,2,2,true,half,true>(weights,x,out,ids,list,shape,tid,gid,tile);
 }
 
 // Store the four adjacent 8x8 right operands in SIMD lane order.
