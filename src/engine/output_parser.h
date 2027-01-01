@@ -26,6 +26,7 @@ inline std::string random_id(const char* prefix) {
 
 // The markup of a call between its <tool_call> and </tool_call>
 enum class CallFormat {
+  Mistral5,  // [TOOL_CALLS]name[ARGS]{...} followed by another call or EOS
   QwenXml,   // <function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function> (Qwen3.5+'s templates)
   Glm,       // NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>... (GLM-4.5's and 4.7's, Flint's)
   Hy4,       // Glm's markup with Hy4-flash's ":opensource" tags (<arg_key:opensource>...), every call of the turn inside
@@ -53,6 +54,7 @@ class OutputParser {
         tc_close_(tc_close), in_think_(start_in_think), parse_tools_(parse_tools),
         think_tools_(think_tools && parse_tools && !text_tags.any()), think_ws_(think_ws), fmt_(call_format),
         tools_(tools) {
+    if (fmt_ == CallFormat::Mistral5) args_id_ = t.find("[ARGS]");
     if (fmt_ == CallFormat::Inkling2) {
       ink2_model_ = t.find("<|message_model|>");
       ink2_text_ = t.find("<|content_text|>");
@@ -125,6 +127,11 @@ class OutputParser {
       held_.clear();
       return d;
     }
+    if (fmt_ == CallFormat::Mistral5 && in_tool_) {
+      tool_buf_ += s;
+      finish_mistral(d, ended);
+      return d;
+    }
     if (in_tool_) {
       // unterminated tool call: surface as text
       emit(d, (tt_.tc_open.empty() ? "<tool_call" + sfx_ + ">" : tt_.tc_open) + tool_buf_ + s);
@@ -140,7 +147,30 @@ class OutputParser {
   int promoted() const { return promoted_; }  // tool calls returned from the reasoning (think_tools)
 
  private:
+  void finish_mistral(ChatDelta& d, bool ended) {
+    auto split = tool_buf_.find("[ARGS]");
+    if (ended && split != std::string::npos) {
+      ToolCall call;
+      call.name = tool_buf_.substr(0, split);
+      auto args = ojson::parse(tool_buf_.substr(split+6), nullptr, false);
+      if (has_tool(call.name) && args.is_object()) {
+        call.arguments = args.dump();
+        call.id = random_id("call_");
+        d.tool_calls.push_back(std::move(call));
+      }
+    }
+    in_tool_ = false;
+    tool_buf_.clear();
+  }
+
   void push_plain(ChatDelta& d, int id) {
+    if (fmt_ == CallFormat::Mistral5 && !in_tool_ && id == args_id_) return;
+    if (fmt_ == CallFormat::Mistral5 && in_tool_ && (id == tc_open_ || id == tc_close_)) {
+      tool_buf_ += dec_.flush();
+      finish_mistral(d,true);
+      in_tool_ = id == tc_open_;
+      return;
+    }
     if (fmt_ == CallFormat::Inkling2) {
       push_ink2(d, id);
       return;
@@ -656,6 +686,7 @@ class OutputParser {
   StreamDecoder hdec_;  // text of held tokens (think_tools)
   TextTags tt_;
   std::string pend_;    // TextTags: decoded text that may begin a tag
+  int args_id_ = -1;
   int think_open_, think_close_, tc_open_, tc_close_;
   int ink2_model_ = -1, ink2_text_ = -1, ink2_tool_text_ = -1, ink2_tool_err_ = -1;
   bool ink2_hdr_ = false;

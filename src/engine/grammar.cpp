@@ -1726,7 +1726,7 @@ TokenTable::TokenTable(const Tokenizer& tok, int model_vocab, const std::vector<
     }
     for (size_t k = c; k < s.size(); ++k) {
       path.push_back(uint32_t(byte_.size()));
-      byte_.push_back(uint8_t(s[k])), depth_.push_back(uint8_t(std::min<size_t>(k + 1, 255)));
+      byte_.push_back(uint8_t(s[k])), depth_.push_back(int(k + 1));
       tok_.push_back(-1), end_.push_back(0);
     }
     if (tok_[path.back()] >= 0) {
@@ -1743,7 +1743,6 @@ TokenTable::TokenTable(const Tokenizer& tok, int model_vocab, const std::vector<
     end_[path.back()] = uint32_t(byte_.size());
     path.pop_back();
   }
-  if (max_depth_ > 255) fatal("grammar: a token of %d bytes", max_depth_);
   logi("grammar: %d tokens in a %zu-node trie%s (%.0f ms)", int(text.size()), byte_.size(),
        dups ? (", " + std::to_string(dups) + " with the bytes of another").c_str() : "", now_ms() - t0);
 }
