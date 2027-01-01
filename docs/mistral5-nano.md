@@ -1,6 +1,12 @@
 # Mistral 5 Nano in Kapitsa
 
-Experimenteller Textpfad für das 95B-A7B-Modell im Format oQh v2 mit dem getesteten oQ2h-Gewichtslayout. Der Lader prüft Modellgeometrie, Schichtfolge, Datentypen und Tensorgrößen. Für die Inferenz genügen C++20 und Metal. Die Datei mit dem MTP-Kopf darf vorhanden sein. Standardmäßig generiert das Hauptmodell allein. Optional sind ein oder zwei MTP-Vorschläge pro Schritt möglich. Vision und persistenter SSD-Präfixcache sind in diesem Pfad noch nicht verfügbar.
+Experimenteller Text- und Bildpfad für das 95B-A7B-Modell im Format oQh v2 mit dem getesteten oQ2h-Gewichtslayout. Der Lader prüft Modellgeometrie, Schichtfolge, Datentypen und Tensorgrößen. Für die Inferenz genügen C++20 und Metal. Die Datei mit dem MTP-Kopf darf vorhanden sein. Standardmäßig generiert das Hauptmodell allein. Optional sind ein oder zwei MTP-Vorschläge pro Schritt möglich. Ein persistenter SSD-Präfixcache ist in diesem Pfad noch nicht verfügbar.
+
+## Bilder
+
+Mit den BF16-Gewichten für Pixtral und den Projektor verarbeitet der Server einzelne oder mehrere Bilder. Beim Start muss das Protokoll `images: Pixtral` enthalten. Die Gewichte werden erst beim ersten Bild geladen. Ein 28 × 28 Pixel großer Bildbereich belegt einen Token. Pro Zeile kommt ein Trennzeichen hinzu. Das Bildlimit des Servers beträgt standardmäßig 1,2 Megapixel, die längste Seite ist auf 1.540 Pixel beschränkt.
+
+Für `/v1/responses` enthält die Nutzernachricht einen Eintrag vom Typ `input_image` mit `image_url` und einen Eintrag vom Typ `input_text`. Die Tests prüfen unterschiedliche Bildinhalte, die Reihenfolge mehrerer Bilder und die Wiederverwendung desselben Bildes. Die Bildverarbeitung unterstützt keine Videos.
 
 ## Kernel-Auswahl
 

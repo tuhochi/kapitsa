@@ -3392,7 +3392,13 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
       const Buffer emb =
           vision_->embeddings(images[k], img_src[k], [&](size_t b) { return make_room(slot, b); }, &encoded);
       end_images.used.push_back(images[k].digest);
-      runs.push_back(vision::EmbedRun{sp.pos, sp.n, emb, 0, vision_->encoder().out_dim()});
+      const int width = vision_->encoder().out_dim();
+      if (images[k].row_break >= 0) {
+        for (int y = 0; y < sp.grid_h; ++y)
+          runs.push_back({sp.pos + y * (sp.grid_w + 1), sp.grid_w, emb, y * sp.grid_w, width});
+      } else {
+        runs.push_back({sp.pos, sp.n, emb, 0, width});
+      }
       ++(encoded ? img_encoded : img_reused);
     }
     img_ms += now_ms() - t0;

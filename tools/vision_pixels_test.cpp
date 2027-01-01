@@ -18,6 +18,24 @@ void check(bool ok, const char* what) {
 }
 
 int main() {
+  {
+    Prepared p;
+    p.grid_w = 3;
+    p.grid_h = 2;
+    p.tokens = 6;
+    p.row_break = 12;
+    p.image_end = 13;
+    int boundary = 2;
+    const auto one = expand({1, 10, 2}, 10, {p}, &boundary);
+    check(one.ids == std::vector<int>{1, 10, 10, 10, 12, 10, 10, 10, 13, 2}, "Pixtral row and end marks");
+    check(one.keys.size() == one.ids.size() && one.spans.size() == 1 && one.spans[0].n == 8 && boundary == 9,
+          "Pixtral prefix positions include separators");
+    p.digest[0] = 1;
+    const auto other = expand({1, 10, 2}, 10, {p});
+    check(common_prefix(one.keys, one.spans, one.digests, other) == 1, "different image invalidates prefix");
+    const auto two = expand({1, 10, 10}, 10, {p, p});
+    check(two.spans.size() == 2 && two.spans[1].pos == 9 && two.ids.back() == 13, "adjacent pictures");
+  }
   const size_t page = pixel_page_size();
   bool aligned = true, bounded = true, copied = true, moved = true;
   for (size_t n : {size_t(1), size_t(16), page - 16, page - 1, page, page + 1, size_t(1376 * 864 * 3)}) {
