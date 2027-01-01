@@ -160,11 +160,21 @@ Für den Vergleich denselben Modellordner und identische Anfragen verwenden. Pro
 
 Die Trellis-Dekodierung folgt der [FITQ-Formatspezifikation](https://github.com/Morrowmake/fitq) von Morrowmake, Abschnitte 6 und 7 (CC BY 4.0). Die Implementierung passt die Bitfenster und Koeffizienten für den nativen Metal-Pfad an.
 
-## Tool calls
+## Native Tool-Aufrufe
 
-Use automatic tool selection with non-strict function tools. Nano emits
-`[TOOL_CALLS]name[ARGS]{...}`. The parser returns only declared names with
-JSON object arguments. It does not validate the full argument schema.
-Requests requiring the XML tool grammar (including strict tools, required
-or named tool choice) return a client error. Do not have a proxy force
-`strict: true` on automatic calls. JSON output without tools is separate.
+Bei automatischer Tool-Auswahl erzeugt Nano `[TOOL_CALLS]name[ARGS]{...}`. Der Server baut pro Anfrage aus den angebotenen Funktionsnamen einschließlich nachgereichter Definitionen einen Präfixbaum. Er akzeptiert nur verlustfrei tokenisierbare Namen ohne Steuerzeichen des Tokenizers. Ein Name darf maximal 4.096 Bytes lang sein. Der Baum ist auf 262.144 Knoten begrenzt.
+
+Die GPU sperrt verwaiste `[ARGS]` vor der Tokenauswahl und erlaubt nach `[TOOL_CALLS]` nur noch Fortsetzungen zu einem angebotenen Namen. Ist ein vollständiger Name zugleich Präfix eines anderen, bleiben beide Möglichkeiten offen. Während des Reasonings und ohne angebotene Tools kann kein Aufruf beginnen. Die Prüfung umfasst das erste Ausgabetoken, serielle Schritte und alle Zielzeilen bei MTP. Der Entwurf darf weiterhin beliebige Tokens vorschlagen. Nur vom gefilterten Hauptmodell bestätigte Vorschläge gelangen in die Ausgabe. Die Zustände liegen getrennt je Slot und werden bei jeder Anfrage neu initialisiert.
+
+Bei Temperatur null wählt Nano das höchste verbleibende Logit über die vorhandenen Argmax-Kernel aus. Der probabilistische Sampler setzt eine positive Temperatur voraus.
+
+Der Parser akzeptiert vollständige Aufrufe mit JSON-Objekt und deklariertem Namen. Die Maske ersetzt weder eine vollständige Schema-Prüfung der Argumente noch eine Berechtigungsprüfung des ausführenden Clients. Normaler Text kann weiterhin einen Tool-Namen enthalten. Anfragen mit erzwungener XML-Tool-Grammatik, etwa `strict: true`, vorgeschriebene oder namentlich erzwungene Aufrufe, bleiben für Nano abgewiesen. JSON-Ausgabe ohne Tools ist davon unabhängig.
+
+```sh
+cmake --build build --target mistral5_tools_test mistral5_protocol_test
+build/mistral5_protocol_test "$MODEL"
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 build/mistral5_tools_test "$MODEL"
+build/mistral5_tools_test "$MODEL"
+```
+
+Der GPU-Test benötigt den Nano-Tokenizer und prüft unter anderem konkurrierende Namen, absichtlich fehlerhafte Logits, den zweiten Ast einer Verifikation und die Rücknahme verworfener Vorschläge. Die Zeitangaben am Ende messen nur den Maskenkernel. Für den Leistungsvergleich der gesamten Engine sind getrennte Läufe mit demselben Modell, Prompt, Cachezustand, Seed und Sampling nötig.

@@ -42,6 +42,7 @@ struct Seq {
   int n_back = 0;
   int pend_pos = 0;                // position of the first pending row (Nemotron-H)
   int pend_half = 0;               // which half of pend_qkv holds the pending rows (Nemotron-H: 2 x 8 rows)
+  Buffer nano_tools;  // Mistral 5 native call trie and per-position states, replaced on each turn.
   uint8_t nano_hits = 0;  // Recent first-choice matches, reset at each MTP warmup.
   Buffer mtp_kc, mtp_vc;           // MTP head's attention cache (positions = trunk positions)
   // Qwen3.8-Flash-Next: per attention layer (and the MTP head's) the sparse-attention indexer's raw index keys
