@@ -168,14 +168,15 @@ struct VitAttnParams {
   float scale;  // softmax scale (1/sqrt(D))
 };
 
-constant constexpr uint kVitBK = 32;
+// Leave room for Metal's validation shadow buffers on 32 KiB devices.
+constexpr uint vit_bk(uint d) { return d == 128 ? 16 : 32; }
 constant constexpr float kVitNeg = -1.0e30f;
 
 template <uint D, uint NSG, uint RB>
 NI_INLINE void vit_attn_impl(const device half* Q, const device half* K, const device half* V, device half* O,
                              constant VitAttnParams& p, uint2 tg, uint tid, uint sg, uint lane,
                              threadgroup half* kt, threadgroup half* vs) {
-  constexpr uint BK = kVitBK, ND = D / 8, NC = BK / 8, NT = NSG * 32;
+  constexpr uint BK = vit_bk(D), ND = D / 8, NC = BK / 8, NT = NSG * 32;
   constexpr uint KLD = BK + 8;  // K^T: one row per dim, BK keys
   constexpr uint VLD = D + 8;   // V: one row per key, D dims
   const uint h = tg.y;
@@ -296,8 +297,8 @@ NI_INLINE void vit_attn_impl(const device half* Q, const device half* K, const d
       device half* O [[buffer(3)]], constant VitAttnParams& p [[buffer(4)]],                                  \
       uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                     \
       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {                   \
-    threadgroup half kt[D * (kVitBK + 8)];                                                                     \
-    threadgroup half vs[kVitBK * (D + 8)];                                                                     \
+    threadgroup half kt[D * (vit_bk(D) + 8)];                                                                     \
+    threadgroup half vs[vit_bk(D) * (D + 8)];                                                                     \
     vit_attn_impl<D, NSG, RB>(Q, K, V, O, p, tg, tid, sg, lane, kt, vs);                                       \
   }
 // threadgroup = NSG simdgroups x RB blocks of 8 queries each. Head dimensions: 64 (the Qwen3.5-4B's tower), 72 (the
@@ -313,6 +314,7 @@ NI_VIT_ATTN(vit_attn_d72_s4r2, 72, 4, 2)
 NI_VIT_ATTN(vit_attn_d72_s8r2, 72, 8, 2)
 NI_VIT_ATTN(vit_attn_d80_s4, 80, 4, 1)
 NI_VIT_ATTN(vit_attn_d80_s8, 80, 8, 1)
+NI_VIT_ATTN(vit_attn_d128_s4, 128, 4, 1)
 
 // ==== the Qwen3.5 ViT ====
 

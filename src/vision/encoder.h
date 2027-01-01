@@ -28,6 +28,7 @@ struct Prepared {
   int grid_t = 1, grid_h = 0, grid_w = 0;  // its token grid (positions use it): tokens = grid_t * grid_h * grid_w
   Digest digest{};                         // the picture and the shape the processor gave it: equal digests, equal rows
   int width = 0, height = 0;               // the encoder's input size (after resizing)
+  int row_break = -1, image_end = -1;  // Optional token after each grid row, including the last.
   PixelBuffer pixels;                      // the encoder's input (QwenViT: resized RGB rows, RadioViT: half patch
                                            // rows); empty when only the metadata came from the cache
                                            // (Vision::embeddings prepares it again)

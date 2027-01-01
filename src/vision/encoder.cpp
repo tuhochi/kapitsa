@@ -10,6 +10,8 @@
 
 namespace ni::vision {
 
+std::unique_ptr<ImageEncoder> open_pixtral(const std::string& dir, long max_pixels);
+
 std::unique_ptr<ImageEncoder> open_encoder(const std::string& dir, long max_pixels) {
   QwenViTConfig qc;
   if (QwenViT::supports(dir, &qc)) {
@@ -23,8 +25,7 @@ std::unique_ptr<ImageEncoder> open_encoder(const std::string& dir, long max_pixe
     rc.max_pixels = max_pixels == kModelDefaultPixels ? kRadioDefaultMaxPixels : std::max(0L, max_pixels);
     return std::make_unique<RadioViT>(dir, rc);
   }
-  // other models' encoders go here, each behind ImageEncoder, with the model's prefill calling enc_embed_runs
-  return nullptr;
+  return open_pixtral(dir, max_pixels);
 }
 
 // ---- Vision ----
@@ -179,14 +180,20 @@ Prompt expand(const std::vector<int>& ids, int placeholder, const std::vector<Pr
       throw Error("the prompt has more image placeholders than images (an <|image_pad|> written in the text?)");
     const Prepared& p = images[k++];
     for (int t : pre) pr.ids.push_back(t), pr.keys.push_back(t);
-    pr.spans.push_back(ImageSpan{int(pr.ids.size()), p.tokens, p.grid_t, p.grid_h, p.grid_w});
+    const int separators = p.row_break >= 0 ? p.grid_h : 0;
+    pr.spans.push_back(ImageSpan{int(pr.ids.size()), p.tokens + separators, p.grid_t, p.grid_h, p.grid_w});
     pr.digests.push_back(p.digest);
     for (int j = 0; j < p.tokens; ++j) {
       pr.ids.push_back(placeholder);
       pr.keys.push_back(image_key(p.digest, j));
+      if (separators && (j + 1) % p.grid_w == 0) {
+        const int marker = j + 1 == p.tokens ? p.image_end : p.row_break;
+        pr.ids.push_back(marker);
+        pr.keys.push_back(marker);
+      }
     }
     for (int t : post) pr.ids.push_back(t), pr.keys.push_back(t);
-    if (index && int(i) < *index) shift += p.tokens - 1 + wrap;
+    if (index && int(i) < *index) shift += p.tokens + separators - 1 + wrap;
   }
   if (k != images.size())
     throw Error("the chat template rendered " + std::to_string(k) + " of the request's " + std::to_string(images.size()) +

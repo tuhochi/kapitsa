@@ -434,6 +434,15 @@ void Mistral5::encode_prefill(Encoder& e, Seq& s, int pos, int rows, const Sampl
   };
   run(e, "m5_embedding", 12, rows, 256,
       {s.tok, W("embed_tokens.weight"), W("embed_tokens.scales"), W("embed_tokens.biases"), streams}, pos);
+  if (s.embeds) {
+    for (const auto& image : *s.embeds) {
+      const int first = std::max(pos, image.pos);
+      const int end = std::min(pos + rows, image.pos + image.n);
+      if (first < end)
+        run(e, "m5_image_rows", 12, end - first, 256, {image.src, streams},
+            Pair5{image.row + first - image.pos, first - pos});
+    }
+  }
   int gi = 0, ai = 0;
   // Commit an early prefix so Metal can run while the host encodes the
   // remaining layers. Bound command-buffer duration for long sparse prompts.
