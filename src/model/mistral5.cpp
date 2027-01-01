@@ -520,7 +520,7 @@ void Mistral5::encode_prefill(Encoder& e, Seq& s, int pos, int rows, const Sampl
   enc_logit_mask(e, s, logits_, 1, vocab(), vocab());
   mistral5::mask_tools(e, s, logits_, pos + rows - 1, 1, false);
   if (sp.min_p > 0 && sp.temperature > 0)
-    run(e, "m5_min_p", 1, 1, 1024, {logits_}, sp.temperature * std::log(sp.min_p));
+    nano_min_p(e, logits_, raw, 1, sp.temperature * std::log(sp.min_p));
   if (sp.temperature <= 0)
     mistral5::greedy(e, logits_, raw, s.tok, pos + rows, 1);
   else if (race && sp.top_k == 0 && sp.top_p == 1)
@@ -666,7 +666,7 @@ int Mistral5::verify(Seq& s, int pos, const SamplingParams& sp, uint32_t step, i
   enc_token_suppression(e, s, logits_, rows, vocab(), vocab());
   mistral5::mask_tools(e, s, logits_, pos, rows, siblings);
   if (sp.min_p > 0 && sp.temperature > 0)
-    run(e, "m5_min_p", rows, 1, 1024, {logits_}, sp.temperature * std::log(sp.min_p));
+    nano_min_p(e, logits_, raw, rows, sp.temperature * std::log(sp.min_p));
   if (sp.temperature <= 0) {
     mistral5::greedy(e, logits_, raw, verified, 0, rows);
   } else if (coupled) {

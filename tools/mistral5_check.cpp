@@ -756,19 +756,25 @@ int main(int argc, char** argv) try {
   attention_check();
   {
     auto& gpu = Gpu::get();
-    auto logits = gpu.alloc(262144 * 4);
-    std::fill_n(logits.as<float>(), 262144, 1.f);
-    logits.as<float>()[17] = 4.f;
-    logits.as<float>()[262143] = 3.f;
+    constexpr int vocab = 262144, rows = 3;
+    auto logits = gpu.alloc(vocab * rows * sizeof(float));
+    auto scratch = gpu.alloc(256 * rows * sizeof(float));
+    std::vector<float> expected(vocab * rows);
+    for (int r = 0; r < rows; ++r) {
+      auto* row = logits.as<float>() + r * vocab;
+      for (int i = 0; i < vocab; ++i) row[i] = i % 37 == 0 ? -INFINITY : float(i % 17) / 16.f;
+      row[17 + r * 1024] = 4.f + r;
+      row[vocab - 1] = 3.f + r;
+      if (r == 2) row[0] = 6.f;
+      float limit = *std::max_element(row, row + vocab) - 1.f;
+      for (int i = 0; i < vocab; ++i) expected[r * vocab + i] = row[i] < limit ? -INFINITY : row[i];
+    }
     auto e = gpu.begin();
-    e->use(gpu.pipeline("m5_min_p"));
-    e->buf(0, logits);
-    e->val(1, -1.f);
-    e->dispatch(1, 1, 1, 1024);
+    nano_min_p(*e, logits, scratch, rows, -1.f);
     e->commit_and_wait();
-    for (int i = 0; i < 262144; i++)
-      if (logits.as<float>()[i] != (i == 17 ? 4.f : i == 262143 ? 3.f : -INFINITY))
-        throw std::runtime_error("relative logit cutoff mismatch");
+    if (!std::equal(expected.begin(), expected.end(), logits.as<float>()))
+      throw std::runtime_error("relative logit cutoff mismatch");
+    gpu.release(scratch);
     gpu.release(logits);
   }
   index_check(4096);

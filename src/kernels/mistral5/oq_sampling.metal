@@ -1,17 +1,24 @@
-// Apply a relative probability cutoff after all other logit masks.
-kernel void m5_min_p(device float4* logits, constant float& delta,
-                     uint t [[thread_index_in_threadgroup]], uint row [[threadgroup_position_in_grid]]) {
-  logits+=row*65536;
-  threadgroup float maxima[32];
-  float4 v=-INFINITY;
-  for (uint j=t;j<65536;j+=1024) v=max(v,logits[j]);
-  float m=simd_max(max(max(v.x,v.y),max(v.z,v.w)));
-  if (!(t%32)) maxima[t/32]=m;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float limit=simd_max(maxima[t%32])+delta;
-  for (uint j=t;j<65536;j+=1024) {
-    float4 a=logits[j];
-    logits[j]=select(a,float4(-INFINITY),a<limit);
+// Reduce each 262144-token row after masking, using 256 independent tiles.
+// The second pass reads the 256 maxima per row and applies the same cutoff.
+kernel void m5_min_p_parts(device const float4* logits, device float* parts,
+                           uint lane [[thread_index_in_simdgroup]], uint2 g [[threadgroup_position_in_grid]]) {
+  logits += g.y * 65536 + g.x * 256;
+  float4 v = -INFINITY;
+  for (uint j = lane; j < 256; j += 32) v = max(v, logits[j]);
+  float m = simd_max(max(max(v.x, v.y), max(v.z, v.w)));
+  if (!lane) parts[g.y * 256 + g.x] = m;
+}
+
+kernel void m5_min_p(device float4* logits, device const float* parts, constant float& delta,
+                     uint lane [[thread_index_in_simdgroup]], uint2 g [[threadgroup_position_in_grid]]) {
+  logits += g.y * 65536 + g.x * 256;
+  parts += g.y * 256;
+  float m = -INFINITY;
+  for (uint j = lane; j < 256; j += 32) m = max(m, parts[j]);
+  const float limit = simd_max(m) + delta;
+  for (uint j = lane; j < 256; j += 32) {
+    float4 a = logits[j];
+    logits[j] = select(a, float4(-INFINITY), a < limit);
   }
 }
 
