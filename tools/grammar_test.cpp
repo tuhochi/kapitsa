@@ -635,7 +635,8 @@ int main(int argc, char** argv) {
             "vocab": {
               "\"": 0, "{": 1, "}": 2, ":": 3,
               "?": 4, "\u20ac": 5,
-              "?\"": 6, "\u20ac\"": 7
+              "?\"": 6, "\u20ac\"": 7,
+              ")" << std::string(1024, 'x') << R"(": 9
             },
             "merges": []
           },
@@ -661,6 +662,13 @@ int main(int argc, char** argv) {
         }
         check(ok, label);
       };
+      // A long literal forces a trie walk past the 8-bit depth boundary.
+      const ojson schema = {{"enum", ojson::array({std::string(1024, 'x')})}};
+      GrammarMatcher long_literal(json_grammar(schema, true), dtt);
+      GrammarState literal = long_literal.start();
+      check(long_literal.advance(literal, 0), "open long literal");
+      check_all_match(long_literal, literal, "1024-byte token mask agrees with advance");
+      check(long_literal.advance(literal, 9), "accept a 1024-byte token");
       GrammarMatcher gm_str(json_grammar(J(R"({"type":"string","minLength":1,"maxLength":2})"), true), dtt);
       GrammarState st_str = gm_str.start();
       gm_str.advance(st_str, 0);  // opening '"' -> apply_bulk (stay and exit tokens)

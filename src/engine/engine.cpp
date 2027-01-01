@@ -9,6 +9,7 @@
 #include "engine/think_control.h"
 #include "engine/tool_args.h"
 #include "model/flint_kv.h"
+#include "model/mistral5.h"
 #include "model/hy4_flash.h"
 #include "model/inkling2.h"
 #include "model/kv_grow.h"
@@ -289,7 +290,7 @@ std::string validate_token_suppression(const std::string& model_dir, const std::
   if (path.empty()) return "";
   try {
     if (Hy4Flash::is_model(model_dir) || Dory::is_model(model_dir) ||
-        NemotronH::is_model(model_dir) || Flint::is_model(model_dir) || Clover::is_model(model_dir))
+        NemotronH::is_model(model_dir) || Mistral5::is_model(model_dir) || Flint::is_model(model_dir) || Clover::is_model(model_dir))
       return "token suppression: --suppress-tokens currently supports the Qwen35, Qwen4Exp and Inkling2 backends only";
     const std::string content = read_token_suppression_file(path);
     int vocab_size = 0;
@@ -445,6 +446,10 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
     nh_ = m.get();
     model_ = std::move(m);
     publisher_sampling();
+  } else if (Mistral5::is_model(opts_.model_dir)) {
+    m5_ = true;
+    model_ = std::make_unique<Mistral5>(opts_.model_dir, std::getenv("NI_M5_MTP") != nullptr);
+    publisher_sampling();
   } else if (Flint::is_model(opts_.model_dir)) {
     auto m = std::make_unique<Flint>(opts_.model_dir, opts_.prefill_chunk);
     flint_ = m.get();
@@ -490,8 +495,8 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
               opts_.model_dir.c_str(), bad.c_str());
     }
     if (flint_) src = flint_template(src);
-    tmpl_ = std::make_unique<minja::chat_template>(src, flint_ ? "<|begin_of_text|>" : "",
-                                                   flint_ ? "<|end_of_text|>" : "<|im_end|>");
+    tmpl_ = std::make_unique<minja::chat_template>(src, m5_ ? "<s>" : flint_ ? "<|begin_of_text|>" : "",
+                                                   m5_ ? "</s>" : flint_ ? "<|end_of_text|>" : "<|im_end|>");
     preserve_thinking_default_ = !flint_ && !nh_ && !dory_ && preserve_thinking_template(src);
     reasoning_effort_template_ = !flint_ && !nh_ && !dory_ && src.find("reasoning_effort") != std::string::npos;
     xhigh_high_effort_ = reasoning_effort_template_ && xhigh_high_effort_template(src);
@@ -507,6 +512,12 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
       tc_open_ = tok_.find("<tool_call:opensource>");
       tc_close_ = tok_.find("</tool_call:opensource>");
     }
+  }
+  if (m5_) {
+    think_open_ = tok_.find("[THINK]");
+    think_close_ = tok_.find("[/THINK]");
+    tc_open_ = tok_.find("[TOOL_CALLS]");
+    tc_close_ = tok_.find("</s>");
   }
   think_space_.assign(size_t(tok_.vocab_size()), 0);
   for (int id = 0; id < tok_.vocab_size(); ++id) {
@@ -762,6 +773,7 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
                                                " drafts per cycle)"
                          : dfl_ && dfl_->tree() ? std::string("KFlash speculative decoding (DFlash2 lattice, tree verify)")
                          : dfl_ ? "DFlash2 speculative decoding (verify " + std::to_string(dfl_->verify_depth()) + " of 7)"
+                         : m5_ && std::getenv("NI_M5_MTP") ? "Nano MTP depth " + std::to_string(Mistral5::requested_depth())
                          : spec_ ? "MTP speculative decoding depth " + std::to_string(opts_.spec_depth)
                          : dory_spec_ > 0 ? "speculative decoding (" +
                                                     (dory_spec_kind() == "ngram"  ? std::string("prompt lookup")
@@ -783,7 +795,7 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
     f.unsupported = dflash_unsupported;
     f.unbound = lp.dflash_unbound;
     f.unbound_missing = lp.dflash_unbound_missing;
-    f.mtp_depth = spec_ ? opts_.spec_depth : 0;
+    f.mtp_depth = spec_ ? opts_.spec_depth : m5_ && std::getenv("NI_M5_MTP") ? Mistral5::requested_depth() : 0;
     f.self_drafts = flint_ngram_ > 0 && flint_self_ > 0                ? "prompt lookup and Flint self-drafts"
                     : flint_self_ > 0                                 ? "Flint self-drafts at long prompts"
                     : flint_ngram_ > 0 || nh_ngram_ > 0               ? "prompt lookup"
@@ -817,6 +829,11 @@ std::string Engine::kflash_source() const {
   if (lili_) return lili_->name();
   if (dfl_) return "DFlash2";
   if (flint_ngram_ > 0 || nh_ngram_ > 0) return "prompt lookup";
+  if (m5_ && std::getenv("NI_M5_MTP")) {
+    std::string mode = std::getenv("NI_M5_MTP");
+    if (mode == "tree" || mode == "tree-history") return "MTP " + mode;
+    return "MTP";
+  }
   if (spec_) return "MTP";
   if (dory_spec_ > 0)
     return dory_spec_kind() == "ngram" ? "prompt lookup" : dory_spec_kind() == "self" ? "1-loop drafts" : "prompt lookup, 1-loop drafts";
@@ -925,6 +942,11 @@ std::string unsupported_model(const std::string& model_dir) {
   }
   // (Flint with NI_KV_I8: refused here, not by the constructor's fatal, which exits a running server on a model switch;
   // #1257)
+  if (Mistral5::is_model(model_dir)) {
+    try { Mistral5::plan(model_dir); }
+    catch (const std::exception& e) { return e.what(); }
+    return {};
+  }
   if (Flint::is_model(model_dir)) {
     const char* why = flint_kv_i8_requested_refusal();
     return why ? why : "";
@@ -990,6 +1012,7 @@ MemPlan model_plan(const std::string& model_dir, int prefill_chunk) {
   const MemPlan p = Inkling2::is_model(model_dir) ? Inkling2::plan(model_dir, prefill_chunk)
                     : Hy4Flash::is_model(model_dir) ? Hy4Flash::plan(model_dir, prefill_chunk)
                     : Dory::is_model(model_dir)     ? Dory::plan(model_dir, prefill_chunk)
+                    : Mistral5::is_model(model_dir) ? Mistral5::plan(model_dir)
                     : Flint::is_model(model_dir)    ? Flint::plan(model_dir, prefill_chunk)
                     : Qwen4Exp::is_model(model_dir) ? Qwen4Exp::plan(model_dir, prefill_chunk)
                     : NemotronH::is_model(model_dir) ? NemotronH::plan(model_dir, prefill_chunk)
@@ -999,7 +1022,7 @@ MemPlan model_plan(const std::string& model_dir, int prefill_chunk) {
   return p;
 }
 static size_t model_ane_bytes(const std::string& model_dir, const MemPlan& p) {
-  if (Dory::is_model(model_dir) || Flint::is_model(model_dir) || Hy4Flash::is_model(model_dir) ||
+  if (Dory::is_model(model_dir) || Mistral5::is_model(model_dir) || Flint::is_model(model_dir) || Hy4Flash::is_model(model_dir) ||
       Inkling2::is_model(model_dir))
     return 0;
   return NemotronH::is_model(model_dir) ? p.ane : Qwen35::ane_plan(model_dir, p).bytes;
@@ -1144,7 +1167,7 @@ LoadPlan plan_load(const std::string& model_dir, const std::string& dflash, bool
   // its own decoding (self-speculative or block diffusion)
   const bool clover = Clover::is_model(model_dir);
   if (clover && Clover::decode_mode() != "auto" && Clover::decode_mode() != "dflash") lp.dflash_off = true;
-  if (Dory::is_model(model_dir) || Flint::is_model(model_dir) || Hy4Flash::is_model(model_dir) ||
+  if (Dory::is_model(model_dir) || Mistral5::is_model(model_dir) || Flint::is_model(model_dir) || Hy4Flash::is_model(model_dir) ||
       Inkling2::is_model(model_dir)) {
     lp.dflash_off = true;  // no block drafter for Dory, Flint, Hy4-flash or Inkling-2
   } else if (NemotronH::is_model(model_dir)) {
@@ -3218,6 +3241,9 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
     std::string why;
     if (grammar_calls(*r.grammar) && (tc_open_ < 0 || tc_close_ < 0))
       why = "this model has no <tool_call> / </tool_call> tokens: its replies cannot be held to tool calls";
+    else if (grammar_calls(*r.grammar) && m5_)
+      why = "Mistral 5 uses [TOOL_CALLS] and [ARGS], which the XML tool grammar cannot constrain: "
+            "use automatic non-strict tools without an output grammar";
     else if (grammar_calls(*r.grammar) && ink2_)
       why = "Inkling-2 writes its tool calls in its own JSON markup, which the tool-call grammar does not hold yet: "
             "send tool_choice \"auto\" and non-strict tools";
@@ -3539,6 +3565,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   sp.temperature = r.temperature;
   sp.top_p = r.top_p;
   sp.top_k = r.top_k;
+  if (m5_) sp.min_p = std::clamp(r.min_p, 0.f, 1.f);
   sp.seed = r.seed ? r.seed : uint32_t(std::random_device{}());
   // kapitsa#1286: a top_k the two-pass sampler cannot hold (<= 0: no truncation; above its 64) is sampled over the whole
   // vocabulary (sampler.h). Nemotron-H's KFlash tree loop (LiLiCorr, DSpark: full_tree) samples its verify's rows that
@@ -3548,7 +3575,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   // (Clover's own loops draw from the whole vocabulary already, its pick kernel applying no top-k: they are kept.)
   const bool full_tree = full_vocab(sp) && lili_ && kf_budget_;
   const bool full_steps = full_vocab(sp) && !clover_own && !full_tree;
-  if (full_steps)
+  if (full_steps && !(m5_ && std::getenv("NI_M5_MTP")))
     logi("chat: top_k %d at temperature %.2f: sampled over the whole vocabulary, plain steps (kapitsa#1286)", sp.top_k,
          sp.temperature);
   else if (full_tree)
@@ -3631,6 +3658,9 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   }
   double t0 = now_ms();
   const int C = prefill_chunk_for(n - start);
+  auto* nano = m5_ && std::getenv("NI_M5_MTP") && !gm && !tc.on() && r.max_tokens >= 3
+                   ? static_cast<Mistral5*>(model_.get()) : nullptr;
+  int draft_base = -1;
   int p = start;
   int last_chunk_row = 0;
   int saved_ckpt = -1;  // the checkpoint this prefill saves (DFlash2: its ring snapshot follows the prompt commit)
@@ -3961,6 +3991,10 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
     } else {
       model_->encode_prefill(*e, s, p, T, sp, 0, p + T == n && !clover_diffusion, snap, snap ? snap_at - p : 0);
     }
+    if(nano && p+T==n && T>0 && !s.mask_rows) {
+      auto setting=std::getenv("NI_M5_HISTORY");
+      draft_base=nano->warm(*e,s,n,T,setting?std::max(0,std::atoi(setting)):128);
+    }
     // MTP history: pairs (hidden_i, token_{i+1}) for prompt rows whose next token is known
     const bool defer = !vpf && spec_ && mtp_defer && !split && p + T == n;
     if (nc < 2 && !vpf && spec_ && !defer) q35_->encode_mtp_prefill(*e, s, p, std::min(p + T, n - 1) - p, 0);
@@ -4079,10 +4113,10 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   // returned turns, unless the template writes a newline of its own there: think_ws_; the Nano 9B v2's tags as text;
   // Flint's calls in GLM's markup)
   OutputParser parser(tok_, think_open_, think_close_, tc_open_, tc_close_, think, !call_tools.empty(), call_tools,
-                      ink2_ ? false : think_tools,
+                      (m5_ || ink2_) ? false : think_tools,
                       ((nh_ != nullptr || dory_ != nullptr || flint_ != nullptr) && think_ws_) || ink2_ != nullptr,
                       text_tags_,
-                      ink2_ ? CallFormat::Inkling2 : flint_ ? CallFormat::Glm : hy4_ ? CallFormat::Hy4 : CallFormat::QwenXml);
+                      m5_ ? CallFormat::Mistral5 : ink2_ ? CallFormat::Inkling2 : flint_ ? CallFormat::Glm : hy4_ ? CallFormat::Hy4 : CallFormat::QwenXml);
   const auto& eos = stop_ids_;
   double t1 = now_ms();
   int gen = 0;
@@ -4165,6 +4199,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   const int depth = spec_ ? opts_.spec_depth : 0;
   KfWrap kfw;  // this request's KFlash: its decode loop asks it for the rows of a cycle and tells it what the cycle wrote
   kfw.source = kflash_source();
+  if (m5_ && draft_base<0 && !kfw.source.empty()) kfw.source="none";
   if (kf_lookup_k_ > 0) kfw.lookup.emplace(kf_lookup_k_, kf_row_cost_);  // (per request: the rows are a function of its own tokens)
   int kf_rows = 1;  // rows of the cycle in flight (cycle_done's report)
   auto cycle_done = [live, &kfw, &kf_rows](int m) {  // a decode cycle wrote m tokens (for a display)
@@ -4188,7 +4223,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
       tr_margin.push_back(a - b);
     }
   };
-  if (live) live->spec.store(full_steps ? 0 : lili_ ? 3 : dfl_ ? 2 : depth > 0 ? 1 : 0, std::memory_order_relaxed),
+  if (live) live->spec.store(draft_base>=0 ? 1 : full_steps ? 0 : lili_ ? 3 : dfl_ ? 2 : depth > 0 ? 1 : 0, std::memory_order_relaxed),
       live->phase.store(2, std::memory_order_relaxed);
   // batched decode: this request decodes (other requests' batch_wanted() counts it) until its loop ends
   struct Decoding {
@@ -4302,6 +4337,41 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   if (clover_own && gm) {
     finish = "error";
     res.error = "structured output is not supported with Clover";
+  } else if (nano && draft_base >= 0 && !g_direct && !tc_direct) {
+    slot.decoding = false;
+    int pos = n, previous = 1, proposed = 0, accepted = 0;
+    while (handle(s.tokens()[pos])) {
+      int rows = std::min({nano->depth() + 1, int(r.max_tokens) - gen, s.limit - pos - 1});
+      if (rows < 1 || (pos + rows >= s.cap && !grow_kv(pos + rows + 1, [] {}))) {
+        finish = "length";
+        res.context_full = true;
+        break;
+      }
+      if (contended()) yield_turn(res);
+      if (rows == 1) {
+        auto x = g.begin();
+        model_->encode_step(*x, s, pos, sp, uint32_t(pos), true);
+        x->commit_and_wait();
+        ++pos;
+        cycle_done(1);
+        continue;
+      }
+      previous = nano->verify(s, pos, sp, uint32_t(pos), previous, draft_base, rows - 1);
+      proposed += nano->proposals();
+      accepted += previous - 1;
+      kf_rows = nano->proposals()+1;
+      cycle_done(previous);
+      int consumed = 1;
+      while (consumed < previous && handle(s.tokens()[pos + consumed])) ++consumed;
+      if (consumed < previous) {
+        if (consumed + 1 < previous) nano->rewind_second(s);
+        pos += consumed + 1;
+        break;
+      }
+      pos += previous;
+    }
+    fed_until = pos;
+    logd("Nano MTP: %d accepted of %d proposals", accepted, proposed);
   } else if (full_steps && !g_direct && !tc_direct) {
     // not batched: other requests' batches do not wait for it (as the constrained loop's)
     slot.decoding = false;
