@@ -390,6 +390,162 @@ static void attention_check() {
   for (auto b : {kv, q, tmp, ref, y, ids}) g.release(b);
 }
 
+static void plain_check() {
+  auto& g = Gpu::get();
+  auto w = g.alloc(64 * 128 * 2), x = g.alloc(32 * 128 * 4), y = g.alloc(3 * 262144 * 4), ref = g.alloc(3 * 262144 * 4);
+  auto tmp = g.alloc(64 * 128 * 4);
+  auto scales = g.alloc(128 * 2), biases = g.alloc(128 * 2);
+  for (int j = 0; j < 128; j++) {
+    scales.as<uint16_t>()[j] = 0x3c00;
+    biases.as<uint16_t>()[j] = 0xbf80;
+  }
+  for (int j = 0; j < 32 * 128; j++) x.as<float>()[j] = (j % 19 - 9) / 64.f;
+  for (int affine : {0, 1}) {
+    for (int j = 0; j < 64 * 128; j++) w.as<uint16_t>()[j] = affine ? j * 97 : 0x3e00 + j % 128;
+    auto e = g.begin();
+    e->use(g.pipeline(affine ? "m5_affine" : "m5_bf16"));
+    e->buf(0, x);
+    e->buf(1, w);
+    if (affine) {
+      e->buf(2, scales);
+      e->buf(3, biases);
+    }
+    e->buf(affine ? 4 : 2, ref);
+    e->val(affine ? 5 : 3, std::array<int, 2>{64, 128});
+    e->dispatch(64, 32, 1, 32);
+    e->use(g.pipeline("m5_expand_plain"));
+    e->buf(0, w);
+    e->buf(1, scales);
+    e->buf(2, biases);
+    e->buf(3, tmp);
+    e->val(4, affine);
+    e->dispatch(8, 1, 1, 256);
+    e->use(g.pipeline("m5_stream_plain"));
+    e->buf(0, tmp);
+    e->buf(1, x);
+    e->buf(2, y);
+    e->val(3, std::array<int, 4>{64, 128, 32, 0});
+    e->dispatch(2, 2, 1, 32);
+    e->commit_and_wait();
+    if (!std::equal(ref.as<float>(), ref.as<float>() + 32 * 64, y.as<float>()))
+      throw std::runtime_error("expanded tile mismatch");
+    for (int count : {24, 29, 32}) {
+      std::fill_n(y.as<float>(), 32 * 64, NAN);
+      auto tile = g.begin();
+      tile->use(g.pipeline("m5_plain24"));
+      tile->buf(0, tmp);
+      tile->buf(1, x);
+      tile->buf(2, y);
+      tile->val(3, std::array<int, 4>{64, 128, count, 0});
+      tile->dispatch(2, (count + 23) / 24, 1, 32);
+      tile->commit_and_wait();
+      for (int j = 0; j < 32 * 64; j++)
+        if (j < count * 64 ? y.as<float>()[j] != ref.as<float>()[j] : !std::isnan(y.as<float>()[j]))
+          throw std::runtime_error("plain24 tile mismatch");
+    }
+    e = g.begin();
+    if (!affine) {
+      e->use(g.pipeline("m5_bf_split"));
+      e->buf(0, x);
+      e->buf(1, w);
+      e->buf(2, y);
+      e->val(3, std::array<int, 2>{64, 128});
+      e->dispatch(64, 32, 1, 256);
+      e->commit_and_wait();
+      if (!std::equal(ref.as<float>(), ref.as<float>() + 32 * 64, y.as<float>()))
+        throw std::runtime_error("split reduction mismatch");
+      e = g.begin();
+    }
+    e->use(g.pipeline("m5_plain_mm"));
+    e->buf(0, x);
+    e->buf(1, w);
+    e->buf(2, scales);
+    e->buf(3, biases);
+    e->buf(4, y);
+    e->val(5, std::array<int, 4>{64, 128, 32, affine});
+    e->dispatch(2, 1, 1, 32);
+    e->commit_and_wait();
+    if (!std::equal(ref.as<float>(), ref.as<float>() + 32 * 64, y.as<float>()))
+      throw std::runtime_error("plain tile mismatch");
+    if (affine) {
+      for (int rows : {2, 3}) {
+        auto batch = g.begin();
+        std::fill_n(y.as<float>(), 32 * 64, NAN);
+        batch->use(g.pipeline(rows == 2 ? "m5_affine2" : "m5_affine3"));
+        batch->buf(0, x);
+        batch->buf(1, w);
+        batch->buf(2, scales);
+        batch->buf(3, biases);
+        batch->buf(4, y);
+        batch->val(5, std::array<int, 2>{64, 128});
+        batch->dispatch(16, 1, 1, 32);
+        batch->commit_and_wait();
+        if (std::memcmp(y.ptr(), ref.ptr(), rows * 64 * 4)) throw std::runtime_error("batched affine mismatch");
+      }
+      for (int rows : {1, 2, 3}) {
+        auto check = g.begin();
+        std::fill_n(y.as<float>(), 3 * 262144, NAN);
+        for (int variant : {0, 1}) {
+          check->use(g.pipeline(!variant    ? "m5_affine"
+                                : rows == 1 ? "m5_vocab1"
+                                : rows == 2 ? "m5_vocab2"
+                                            : "m5_vocab3"));
+          check->buf(0, x);
+          check->buf(1, w);
+          check->buf(2, scales);
+          check->buf(3, biases);
+          check->buf(4, variant ? y : ref);
+          check->val(5, std::array<int, 2>{262144, 128});
+          check->dispatch(variant ? (rows == 1 ? 16 : 8) : 64, variant ? 1 : rows, 1, 32);
+        }
+        check->commit_and_wait();
+        for (int r = 0; r < rows; r++)
+          if (!std::equal(ref.as<float>() + 262144 * r, ref.as<float>() + 262144 * r + 64, y.as<float>() + 262144 * r))
+            throw std::runtime_error("vocabulary projection mismatch");
+      }
+    }
+  }
+  for (auto b : {w, x, y, ref, scales, biases, tmp}) g.release(b);
+}
+
+static void recurrent_check() {
+  auto& g = Gpu::get();
+  constexpr int rows = 65;
+  auto x = g.alloc(rows * 16896 * 4), gates = g.alloc(rows * 96 * 4), a = g.alloc(24 * 4), dt = g.alloc(24 * 4);
+  auto norms = g.alloc(rows * 24 * 4), state = g.alloc(1536 * 128 * 4), baseline = g.alloc(state.size);
+  auto out = g.alloc(rows * 1536 * 4), ref = g.alloc(out.size);
+  std::mt19937 rng(4242);
+  for (int pos : {0, rows}) {
+    for (auto b : {x, gates, a, dt})
+      for (size_t i = 0; i < b.size / 4; i++) b.as<float>()[i] = (int(rng() % 513) - 256) / 256.f;
+    auto e = g.begin();
+    auto bind = [&](const char* name, std::initializer_list<Buffer> bs) {
+      e->use(g.pipeline(name));
+      int slot = 0;
+      for (auto b : bs) e->buf(slot++, b);
+      e->val(slot, std::array<int, 2>{rows, pos});
+    };
+    bind("m5_gdp", {x, gates, a, dt, baseline, ref});
+    e->dispatch(1536, 1, 1, 32);
+    bind("m5_prepare", {x, gates, a, dt, norms});
+    e->dispatch(24, rows, 1, 32);
+    bind("m5_recur", {x, gates, norms, state, out});
+    e->dispatch(1536, 1, 1, 32);
+    e->commit_and_wait();
+    for (auto [lhs, rhs] : {std::pair{baseline, state}, std::pair{ref, out}}) {
+      float diff = 0;
+      for (size_t i = 0; i < lhs.size / 4; i++) {
+        float err = std::abs(lhs.as<float>()[i] - rhs.as<float>()[i]);
+        if (!std::isfinite(err)) throw std::runtime_error("nonfinite recurrent result");
+        diff = std::max(diff, err);
+      }
+      printf("recurrent pos=%d max_error=%g\n", pos, diff);
+      if (diff > 1e-5f) throw std::runtime_error("recurrent state or output mismatch");
+    }
+  }
+  for (auto b : {x, gates, a, dt, norms, state, baseline, out, ref}) g.release(b);
+}
+
 static void transform_check() {
   auto& g = Gpu::get();
   std::mt19937 rng(44);
@@ -422,6 +578,117 @@ static void transform_check() {
   printf("Hadamard transforms passed for 4 widths and 3 layouts\n");
 }
 
+static void race_check() {
+  auto& g = Gpu::get();
+  constexpr int vocab = 262144, trials = 2048;
+  auto logits = g.alloc(vocab * 4), partial = g.alloc(8192 * 8), samples = g.alloc(trials * 4);
+  std::fill_n(logits.as<float>(), vocab, -INFINITY);
+  logits.as<float>()[0] = std::log(0.1f);
+  logits.as<float>()[65536] = std::log(0.3f);
+  logits.as<float>()[vocab - 1] = std::log(0.6f);
+  auto race = g.pipeline("m5_race"), peak = g.pipeline("m5_argmax");
+  for (int base = 0; base < trials; base += 128) {
+    auto e = g.begin();
+    for (int i = base; i < base + 128; i++) {
+      e->use(race);
+      e->buf(0, logits);
+      e->buf(1, partial);
+      e->val(2, std::array<uint32_t, 4>{311u, uint32_t(i), 0x3f800000u, 0u});
+      e->dispatch(8192, 1, 1, 32);
+      e->use(peak);
+      e->buf(0, partial);
+      e->buf(1, samples);
+      e->val(2, i);
+      e->dispatch(1, 1, 1, 1024);
+    }
+    e->commit_and_wait();
+  }
+  int counts[3] = {};
+  for (int i = 0; i < trials; i++) {
+    int t = samples.as<int>()[i];
+    if (t != 0 && t != 65536 && t != vocab - 1) throw std::runtime_error("masked token in race");
+    ++counts[t == 0 ? 0 : t == 65536 ? 1 : 2];
+  }
+  const double target[] = {0.1, 0.3, 0.6};
+  for (int i = 0; i < 3; i++)
+    if (std::abs(double(counts[i]) / trials - target[i]) > 0.05)
+      throw std::runtime_error("unexpected race frequencies");
+  printf("race samples %d %d %d\n", counts[0], counts[1], counts[2]);
+  for (auto b : {logits, partial, samples}) g.release(b);
+}
+
+static void draft_check() {
+  auto& g = Gpu::get();
+  // One nonzero activation per row exercises all E2M1 nibbles, both
+  // signs, the E8M0 exponent and reverse expert routing independently.
+  constexpr int k = 4096, n = 16, experts = 10;
+  auto x = g.alloc(experts * k * 4), w = g.alloc(experts * n * k / 2), scales = g.alloc(experts * n * k / 32);
+  auto ids = g.alloc(experts * 4), y = g.alloc(experts * n * 4);
+  std::fill_n(x.as<float>(), experts * k, 0.f);
+  for (int j = 0; j < experts; j++) {
+    ids.as<int>()[j] = experts - 1 - j;
+    x.as<float>()[j * k + 33 * j] = 1;
+    for (int r = 0; r < n; r++) {
+      int row = j * n + r;
+      std::fill_n(w.as<uint8_t>() + row * (k / 2), k / 2, 17 * r);
+      std::fill_n(scales.as<uint8_t>() + row * (k / 32), k / 32, 126 + j % 3);
+    }
+  }
+  auto e = g.begin();
+  e->use(g.pipeline("m5_mx"));
+  e->buf(0, x);
+  e->buf(1, w);
+  e->buf(2, scales);
+  e->buf(3, ids);
+  e->buf(4, y);
+  e->val(5, std::array<int, 2>{n, k});
+  e->dispatch(n, experts, 1, 32);
+  e->commit_and_wait();
+  const float expected[] = {0, .5, 1, 1.5, 2, 3, 4, 6};
+  for (int j = 0; j < experts; j++)
+    for (int r = 0; r < n; r++) {
+      float v = std::ldexp(expected[r % 8], (experts - 1 - j) % 3 - 1);
+      if (y.as<float>()[j * n + r] != (r < 8 ? v : -v)) throw std::runtime_error("MXFP4 decoding mismatch");
+    }
+  for (auto b : {x, w, scales, ids, y}) g.release(b);
+  auto logits = g.alloc(262144 * 4), tokens = g.alloc(16);
+  std::fill_n(logits.as<float>(), 262144, -1.f);
+  logits.as<float>()[42000] = logits.as<float>()[222222] = 3.f;
+  auto op = g.begin();
+  auto tmp = g.alloc(8192 * 8), confidence = g.alloc(4);
+  op->use(g.pipeline("m5_peak"));
+  op->buf(0, logits);
+  op->buf(1, tmp);
+  op->val(2, 0);
+  op->dispatch(8192, 1, 1, 32);
+  op->use(g.pipeline("m5_argmax"));
+  op->buf(0, tmp);
+  op->buf(1, tokens);
+  op->val(2, 1);
+  op->dispatch(1, 1, 1, 1024);
+  op->use(g.pipeline("m5_mass"));
+  op->buf(0, logits);
+  op->buf(1, tokens);
+  op->buf(2, tmp);
+  op->val(3, 1);
+  op->dispatch(1024, 1, 1, 256);
+  op->use(g.pipeline("m5_confidence"));
+  op->buf(0, tmp);
+  op->buf(1, confidence);
+  op->val(2, 0);
+  op->dispatch(1, 1, 1, 1024);
+  op->commit_and_wait();
+  float expectedMass = 1.f / (2.f + 262142.f * std::exp(-4.f));
+  if (!(std::abs(confidence.as<float>()[0] - expectedMass) < 1.e-8f))
+    throw std::runtime_error("draft probability mismatch");
+  g.release(tmp);
+  g.release(confidence);
+  if (tokens.as<int>()[1] != 42000) throw std::runtime_error("draft argmax tie mismatch");
+  g.release(logits);
+  g.release(tokens);
+  printf("MXFP4 and draft argmax passed\n");
+}
+
 int main(int argc, char** argv) try {
   if (argc != 2 && argc != 3) return 2;
   SafetensorsIndex idx(argv[1]);
@@ -431,9 +698,30 @@ int main(int argc, char** argv) try {
   bench::GpuLock lock;
   if (!bench::GpuLock::held_by_caller() && !lock.acquire()) throw std::runtime_error("cannot acquire GPU lock");
   compile_mistral5_kernels();
+  draft_check();
+  race_check();
   transform_check();
+  recurrent_check();
+  plain_check();
   dense_check(idx);
   attention_check();
+  {
+    auto& gpu = Gpu::get();
+    auto logits = gpu.alloc(262144 * 4);
+    std::fill_n(logits.as<float>(), 262144, 1.f);
+    logits.as<float>()[17] = 4.f;
+    logits.as<float>()[262143] = 3.f;
+    auto e = gpu.begin();
+    e->use(gpu.pipeline("m5_min_p"));
+    e->buf(0, logits);
+    e->val(1, -1.f);
+    e->dispatch(1, 1, 1, 1024);
+    e->commit_and_wait();
+    for (int i = 0; i < 262144; i++)
+      if (logits.as<float>()[i] != (i == 17 ? 4.f : i == 262143 ? 3.f : -INFINITY))
+        throw std::runtime_error("relative logit cutoff mismatch");
+    gpu.release(logits);
+  }
   index_check(4096);
   index_check(4128, 24);
   index_check(4101);
