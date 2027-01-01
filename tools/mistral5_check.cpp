@@ -99,7 +99,7 @@ static void measure(const SafetensorsIndex& idx, const mistral5::Projection& d) 
               d.n, d.k, d.bits2);
   }
   auto args = gpu.alloc(24 + 4 * routed);
-  for (int variant : {0, 1, 2, 4, 8, 14, 18, 24, 28}) {
+  for (int variant : {0, 1, 2, 4, 8, 14, 18, 24, 28, 38}) {
     int compact = variant % 10;
     std::fill_n(y.as<float>(), routed * d.n, NAN);
     auto e = gpu.begin();
@@ -113,7 +113,9 @@ static void measure(const SafetensorsIndex& idx, const mistral5::Projection& d) 
       e->val(2, routed);
     e->dispatch(1, 1, 1, compact ? 512 : 256);
     std::string prefix = compact == 8 ? "m5_g32_" : compact == 4 ? "m5_g16_" : compact == 2 ? "m5_gather" : "m5_bundle";
-    if (variant >= 20)
+    if (variant == 38)
+      prefix = "m5_cached32_";
+    else if (variant >= 20)
       prefix = compact == 4 ? "m5_center16_" : "m5_center32_";
     else if (variant >= 10)
       prefix = compact == 4 ? "m5_align16_" : "m5_align32_";

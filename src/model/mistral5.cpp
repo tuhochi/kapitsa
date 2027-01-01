@@ -295,6 +295,7 @@ void Mistral5::linear(Encoder& e, const std::string& p, Buffer x, Buffer y, int 
     if (duo) prefix = width == 32 ? "m5_duo32_" : "m5_duo16_";
     if (duo && kernels.align) prefix = width == 32 ? "m5_align32_" : "m5_align16_";
     if (duo && kernels.center) prefix = width == 32 ? "m5_center32_" : "m5_center16_";
+    if (duo && kernels.center && width == 32 && kernels.cache_slots) prefix = "m5_cached32_";
     auto pl = Gpu::get().pipeline(prefix + (w->shape.back() == k * 5 / 64 ? "25" : "30"));
     e.use(pl);
     e.buf(0, w->buf);
