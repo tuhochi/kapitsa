@@ -71,6 +71,195 @@ static void dense_check(const SafetensorsIndex& idx) {
   throw std::runtime_error("No T6 fixture");
 }
 
+// A kernel benchmark with synthetic history, never an end-to-end speed result.
+static void index_check(int len, int rows = 8) {
+  auto& g = Gpu::get();
+  auto kv = g.alloc(size_t(len) * 1280), q = g.alloc(rows * 512 * 4), w = g.alloc(rows * 4 * 4);
+  auto scores = g.alloc(rows * len * 4), other = g.alloc(rows * len * 4), ids = g.alloc(rows * 2048 * 4);
+  std::mt19937 rng(914);
+  for (int j = 0; j < len; j++)
+    for (int i = 0; i < 128; i++) kv.as<uint16_t>()[640 * j + 512 + i] = 0x3f00 + (rng() % 128);
+  for (int i = 0; i < rows * 512; i++) q.as<float>()[i] = (int(rng() % 17) - 8) / 64.f;
+  for (int i = 0; i < rows * 4; i++) w.as<float>()[i] = i < 4 ? 0.f : (int(rng() % 15) - 7) / 64.f;
+  std::array<int, 2> shape{len - rows, len};
+  auto bins = g.alloc(rows * 128 * 256 * 4), state = g.alloc(rows * 8), counts = g.alloc(rows * 1024 * 8),
+       alt = g.alloc(rows * 2048 * 4);
+  auto packed_keys = g.alloc(len * 256), packed_q = g.alloc(q.size);
+  auto pack = g.begin();
+  pack->use(g.pipeline("m5_pack_index"));
+  pack->buf(0, kv);
+  pack->buf(1, packed_keys);
+  pack->val(2, 0);
+  pack->dispatch(len / 8, 16, 1, 32);
+  pack->use(g.pipeline("m5_pack_query"));
+  pack->buf(0, q);
+  pack->buf(1, packed_q);
+  pack->val(2, 0);
+  pack->dispatch(rows / 2, 16, 1, 32);
+  pack->commit_and_wait();
+  for (int mode = 0; mode < (len % 16 ? 6 : 9); mode++) {
+    if (mode == 1 || mode >= 4) std::fill_n(other.as<uint32_t>(), rows * len, 0xdeadbeefu);
+    auto kernel = g.pipeline(mode == 8   ? "m5_dual_index"
+                             : mode == 7 ? "m5_packed_index"
+                             : mode == 6 ? "m5_index_tile"
+                             : mode == 0 ? "m5_index"
+                             : mode == 1 ? "m5_index8"
+                             : mode >= 4 ? "m5_index_short"
+                                         : "m5_select");
+    std::vector<double> times;
+    for (int rep = 0; rep < 6; rep++) {
+      auto e = g.begin();
+      e->use(kernel);
+      if (mode < 2 || mode >= 4) {
+        e->buf(0, mode >= 8 ? packed_q : q);
+        e->buf(1, w);
+        e->buf(2, mode >= 7 ? packed_keys : kv);
+        e->buf(3, mode ? other : scores);
+        if (mode == 4 || mode == 5)
+          e->val(4, std::array<int, 4>{len - rows, len, mode - 2, 0});
+        else
+          e->val(4, shape);
+        e->dispatch(mode >= 6   ? len / 16
+                    : mode >= 4 ? (len + 3) / 4
+                                : len,
+                    mode == 0                ? rows
+                    : mode == 4 || mode == 5 ? 1
+                                             : rows / 8,
+                    1, 32);
+      } else if (mode == 3) {
+        mistral5::select_long(*e, len - rows, rows, scores, alt, bins, state, counts);
+      } else {
+        e->buf(0, scores);
+        e->buf(1, ids);
+        e->val(2, shape);
+        e->dispatch(rows, 1, 1, 256);
+      }
+      e->commit_and_wait();
+      if (rep) times.push_back(e->gpu_ms());
+    }
+    std::sort(times.begin(), times.end());
+    if (mode == 1 || mode >= 4) {
+      for (int row = 0; row < (mode == 4 || mode == 5 ? mode - 2 : rows); ++row)
+        if (std::memcmp(scores.as<uint32_t>() + row * len, other.as<uint32_t>() + row * len,
+                        (len - rows + row + 1) * 4))
+          throw std::runtime_error("index score mismatch mode " + std::to_string(mode));
+    }
+    printf("index len=%d rows=%d mode=%d median_ms=%.4f\n", len, rows, mode, times[2]);
+  }
+  for (int row = 0; row < rows; row++) {
+    int valid = len - rows + row + 1;
+    auto src = scores.as<uint32_t>() + row * len;
+
+    std::vector<int> expected(valid);
+    std::iota(expected.begin(), expected.end(), 0);
+    std::partial_sort(expected.begin(), expected.begin() + 2048, expected.end(),
+                      [&](int a, int b) { return src[a] != src[b] ? src[a] > src[b] : a < b; });
+    auto got = ids.as<int>() + 2048 * row;
+    std::sort(expected.begin(), expected.begin() + 2048);
+    if (std::memcmp(got, alt.as<int>() + 2048 * row, 2048 * 4)) throw std::runtime_error("parallel selection mismatch");
+    std::sort(got, got + 2048);
+    if (!std::equal(got, got + 2048, expected.begin())) throw std::runtime_error("sparse selection mismatch");
+  }
+  for (int batch : {1, 2, 3, 4}) {
+    bool fork = batch == 4;
+    int count = fork ? 3 : batch;
+    int end = len - rows + count;
+    std::fill_n(other.as<uint32_t>(), rows * len, 0xdeadbeefu);
+    auto e = g.begin();
+    e->use(g.pipeline("m5_index_verify"));
+    e->buf(0, q);
+    e->buf(1, w);
+    e->buf(2, kv);
+    e->buf(3, other);
+    e->val(4, std::array<int, 4>{(len - rows) | (fork ? 1 << 30 : 0), end, fork ? 1 : count, 0});
+    e->dispatch((end + 15) / 16, fork ? count : 1, 1, 32);
+    e->commit_and_wait();
+    for (int row = 0; row < count; row++) {
+      int valid = len - rows + row + 1 - int(fork && row == 2);
+      for (int key = 0; key < end; key++) {
+        int slot = key + int(fork && row == 2 && key == valid - 1);
+        auto expected = key < valid ? scores.as<uint32_t>()[row * len + slot] : 0xdeadbeefu;
+        if (other.as<uint32_t>()[row * end + key] != expected) throw std::runtime_error("verify index mismatch");
+      }
+    }
+  }
+  for (auto b : {kv, q, w, scores, other, ids, bins, state, counts, alt, packed_keys, packed_q}) g.release(b);
+}
+
+static void attention_check() {
+  auto& g = Gpu::get();
+  auto kv = g.alloc(2048 * 1280), q = g.alloc(4608 * 4), tmp = g.alloc(256 * 260 * 16 * 4);
+  auto ref = g.alloc(4096 * 4), y = g.alloc(4096 * 4), ids = g.alloc(2048 * 4);
+  std::mt19937 rng(193);
+  for (int j = 0; j < 2048 * 640; j++) kv.as<uint16_t>()[j] = (rng() % 2 ? 0x3e00 : 0xbe00) + (rng() % 128);
+  for (int i = 0; i < 4608; i++) q.as<float>()[i] = (int(rng() % 17) - 8) / 16.f;
+  for (int shards : {0, 8, 32, 64, 128, 256}) {
+    auto pl = g.pipeline(shards ? "m5_split_attn" : "m5_attn"), merge = g.pipeline("m5_merge_attn");
+    std::vector<double> times;
+    for (int rep = 0; rep < 6; rep++) {
+      auto e = g.begin();
+      for (int iter = 0; iter < 16; iter++) {
+        e->use(pl);
+        e->buf(0, q);
+        e->buf(1, kv);
+        e->buf(2, ids);
+        e->buf(3, shards ? tmp : ref);
+        if (shards) {
+          e->val(4, std::array<int, 2>{2047, shards});
+          e->dispatch(16 * shards, 1, 1, 32);
+          e->use(merge);
+          e->buf(0, tmp);
+          e->buf(1, y);
+          e->val(2, shards);
+        } else
+          e->val(4, 2047);
+        e->dispatch(16, 1, 1, 256);
+      }
+      e->commit_and_wait();
+      if (rep) times.push_back(e->gpu_ms() / 16);
+    }
+    std::sort(times.begin(), times.end());
+    int diff = 0;
+    if (shards)
+      for (int j = 0; j < 4096; j++) {
+        float error = std::abs(y.as<float>()[j] - ref.as<float>()[j]);
+        if (!(error <= 0.00025f)) throw std::runtime_error("attention mismatch");
+        diff += error != 0;
+      }
+    if (shards) {
+      auto bytes = size_t(shards) * 16 * 260 * 4;
+      std::vector<char> expected(tmp.as<char>(), tmp.as<char>() + bytes);
+      std::memset(tmp.ptr(), 0, bytes);
+      auto e = g.begin();
+      e->use(g.pipeline("m5_split_pair"));
+      e->buf(0, q);
+      e->buf(1, kv);
+      e->buf(2, ids);
+      e->buf(3, tmp);
+      e->val(4, std::array<int, 2>{2047, shards});
+      e->dispatch(8 * shards, 1, 1, 32);
+      e->commit_and_wait();
+      for (int i = 0; i < 16 * shards; i++)
+        if (std::memcmp(expected.data() + i * 1040, tmp.as<char>() + i * 1040, 258 * 4))
+          throw std::runtime_error("paired attention mismatch");
+    }
+    printf("attention shards=%d median_ms=%.4f differing=%d\n", shards, times[2], diff);
+  }
+  for (int heads : {2, 4}) {
+    auto e = g.begin();
+    e->use(g.pipeline(heads == 4 ? "m5_attn4" : "m5_attn2"));
+    e->buf(0, q);
+    e->buf(1, kv);
+    e->buf(2, ids);
+    e->buf(3, y);
+    e->val(4, 2047);
+    e->dispatch(16 / heads, 1, 1, 256);
+    e->commit_and_wait();
+    if (std::memcmp(y.ptr(), ref.ptr(), 4096 * 4)) throw std::runtime_error("grouped attention mismatch");
+  }
+  for (auto b : {kv, q, tmp, ref, y, ids}) g.release(b);
+}
+
 static void transform_check() {
   auto& g = Gpu::get();
   std::mt19937 rng(44);
@@ -114,6 +303,12 @@ int main(int argc, char** argv) try {
   compile_mistral5_kernels();
   transform_check();
   dense_check(idx);
+  attention_check();
+  index_check(4096);
+  index_check(4128, 24);
+  index_check(4101);
+  if (argc == 2)
+    for (int len : {32768, 400000, 524288}) index_check(len);
   return 0;
 } catch (const std::exception& e) {
   fprintf(stderr, "%s\n", e.what());

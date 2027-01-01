@@ -8,6 +8,30 @@
 
 namespace ni::mistral5 {
 
+inline void select_long(Encoder& e, int pos, int rows, Buffer ranks, Buffer ids, Buffer bins, Buffer state,
+                        Buffer counts, int flag = 0) {
+  int tiles = (pos + rows + 4095) / 4096, parts = (pos + rows + 511) / 512;
+  auto dispatch = [&](const Pipeline& pl, int x, int y, int threads, std::initializer_list<Buffer> args, int shift,
+                      int stride) {
+    e.use(pl);
+    int slot = 0;
+    for (auto& b : args) e.buf(slot++, b);
+    e.val(slot, std::array<int, 4>{pos | flag, pos + rows, shift, stride});
+    e.dispatch(x, y, 1, threads);
+  };
+  auto& g = Gpu::get();
+  static const auto hist = g.pipeline("m5_hist"), threshold = g.pipeline("m5_threshold"),
+                    count = g.pipeline("m5_counts"), offsets = g.pipeline("m5_offsets"),
+                    scatter = g.pipeline("m5_scatter");
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    dispatch(hist, tiles, rows, 256, {ranks, bins, state}, shift, tiles);
+    dispatch(threshold, rows, 1, 256, {bins, state}, shift, tiles);
+  }
+  dispatch(count, parts, rows, 32, {ranks, state, counts}, 0, parts);
+  dispatch(offsets, rows, 1, 1024, {counts, state}, 0, parts);
+  dispatch(scatter, parts, rows, 32, {ranks, state, counts, ids}, 0, parts);
+}
+
 struct Projection {
   std::string prefix;
   int n, k, bits2;
