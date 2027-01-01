@@ -10,6 +10,136 @@
 
 using namespace ni;
 
+// Undo the packet transpose before walking a circular bitstream, one quad at a time.
+static void reference(const uint32_t* src, const float* x, float* dst, int n, int k, int bits2) {
+  constexpr uint32_t mul[] = {0x229c08b7, 0x1721c301, 0x1cbe79b1, 0xef93fded};
+  int words = bits2 * 4;
+  std::fill_n(dst, n, 0.f);
+  for (int r = 0; r < n; r += 16) {
+    for (int col = 0; col < k; col += 512) {
+      int count = std::min(k - col, 512) / 16;
+      for (int t = 0; t < count; ++t) {
+        uint32_t tile[24];
+        for (int i = 0; i < words; ++i) {
+          int group = i / bits2, j = i % bits2;
+          int p = j < 4 ? 4 * group + j : 16 + (bits2 - 4) * group + j - 4;
+          tile[i] = src[(p / 4 * count + t) * 4 + p % 4];
+        }
+        uint64_t window = tile[words - 1];
+        int left = 0, pos = 0;
+        for (int q = 0; q < 64; ++q) {
+          if (left < 2 * bits2) {
+            window = (window << 32) | tile[pos++];
+            left += 32;
+          }
+          left -= 2 * bits2;
+          uint32_t v = uint32_t(window >> left) * mul[q % 4];
+          v += (v & 0x87878787u) * 17;
+          for (int b = 0; b < 4; ++b)
+            dst[r + q / 4] += (float((v >> (8 * b)) & 255) - 32347.f / 256) * x[col + 16 * t + 4 * (q % 4) + b];
+        }
+      }
+      src += count * words;
+    }
+  }
+}
+
+static void measure(const SafetensorsIndex& idx, const mistral5::Projection& d) {
+  auto& gpu = Gpu::get();
+  const auto& w = idx.get(d.prefix + "tq_words");
+  constexpr int slots = 10;
+  auto weights = gpu.alloc(slots * (w.len / 512));
+  auto x = gpu.alloc(slots * d.k * sizeof(float));
+  auto y = gpu.alloc(slots * d.n * sizeof(float));
+  idx.read(w, 0, weights.ptr(), weights.size);
+  std::mt19937 rng(123);
+  for (int i = 0; i < slots * d.k; ++i) x.as<float>()[i] = (int(rng() % 3) - 1) / 64.f;
+  std::vector<float> expected(slots * d.n);
+  for (int i = 0; i < slots; ++i)
+    reference(weights.as<uint32_t>() + i * w.len / 512 / 4, x.as<float>() + i * d.k, expected.data() + i * d.n, d.n,
+              d.k, d.bits2);
+  std::array<int, 2> shape{d.n, d.k};
+  for (int rows : {4, 2, 1}) {
+    auto kernel = gpu.pipeline("m5_t" + std::to_string(d.bits2 * 5) + "_r" + std::to_string(rows));
+    std::vector<double> times;
+    for (int run = 0; run < 12; ++run) {
+      auto enc = gpu.begin();
+      enc->use(kernel);
+      enc->buf(0, weights);
+      enc->buf(1, x);
+      enc->buf(2, y);
+      enc->val(3, shape);
+      for (int i = 0; i < 32; ++i) enc->dispatch(d.n / rows, slots, 1, 32);
+      enc->commit_and_wait();
+      if (run > 0) times.push_back(enc->gpu_ms() * 1000 / 32);
+      if (run == 0)
+        for (int i = 0; i < slots * d.n; ++i) {
+          if (expected[i] != y.as<float>()[i]) {
+            fprintf(stderr, "mismatch at %d: expected %f got %f\n", i, expected[i], y.as<float>()[i]);
+            throw std::runtime_error("Mistral dot product mismatch");
+          }
+        }
+    }
+    std::sort(times.begin(), times.end());
+    printf("t%.1f %dx%d x%d rows=%d median_us=%.2f\n", d.bits2 * .5, d.n, d.k, slots, rows, times[5]);
+  }
+  // Exercise all 32 rows of the largest tile and an incomplete final group.
+  constexpr int routed = 41;
+  gpu.release(x);
+  gpu.release(y);
+  x = gpu.alloc(routed * d.k * 4);
+  y = gpu.alloc(routed * d.n * 4);
+  expected.resize(routed * d.n);
+  for (int i = 0; i < routed * d.k; i++) x.as<float>()[i] = (int(rng() % 3) - 1) / 64.f;
+  auto ids = gpu.alloc(routed * 4), bundles = gpu.alloc(routed * 128);
+  for (int i = 0; i < routed; i++) {
+    int expert = i == 1 ? 8 : i % 7 ? 3 : 5;
+    ids.as<int>()[i] = expert;
+    reference(weights.as<uint32_t>() + expert * w.len / 512 / 4, x.as<float>() + i * d.k, expected.data() + i * d.n,
+              d.n, d.k, d.bits2);
+  }
+  auto args = gpu.alloc(24 + 4 * routed);
+  for (int variant : {0, 1, 2, 4, 8, 14, 18, 24, 28}) {
+    int compact = variant % 10;
+    std::fill_n(y.as<float>(), routed * d.n, NAN);
+    auto e = gpu.begin();
+    e->use(gpu.pipeline(compact ? "m5_group_list" : "m5_bundle"));
+    e->buf(0, ids);
+    e->buf(1, bundles);
+    if (compact) e->buf(2, args);
+    if (compact)
+      e->val(3, std::array<int, 2>{routed, compact * 4});
+    else
+      e->val(2, routed);
+    e->dispatch(1, 1, 1, compact ? 512 : 256);
+    std::string prefix = compact == 8 ? "m5_g32_" : compact == 4 ? "m5_g16_" : compact == 2 ? "m5_gather" : "m5_bundle";
+    if (variant >= 20)
+      prefix = compact == 4 ? "m5_center16_" : "m5_center32_";
+    else if (variant >= 10)
+      prefix = compact == 4 ? "m5_align16_" : "m5_align32_";
+    e->use(gpu.pipeline(prefix + (d.bits2 == 5 ? "25" : "30")));
+    e->buf(0, weights);
+    e->buf(1, x);
+    e->buf(2, y);
+    e->buf(3, ids);
+    e->buf(4, bundles);
+    e->val(5, shape);
+    if (compact)
+      e->dispatch_indirect(args, d.n == 4096 ? 0 : 12, variant >= 10 ? 64 : 32);
+    else
+      e->dispatch(d.n / 4, routed, 1, 32);
+    e->commit_and_wait();
+    if (!std::equal(expected.begin(), expected.end(), y.as<float>()))
+      throw std::runtime_error("expert bundle mismatch");
+  }
+  gpu.release(args);
+  gpu.release(ids);
+  gpu.release(bundles);
+  gpu.release(weights);
+  gpu.release(x);
+  gpu.release(y);
+}
+
 // Exact, non-constant binary fractions keep the two accumulation orders comparable.
 static void dense_check(const SafetensorsIndex& idx) {
   auto& g = Gpu::get();
@@ -309,6 +439,14 @@ int main(int argc, char** argv) try {
   index_check(4101);
   if (argc == 2)
     for (int len : {32768, 400000, 524288}) index_check(len);
+  for (int b : {5, 6})
+    for (int k : {768, 4096}) {
+      for (auto& d : all)
+        if (d.bits2 == b && d.k == k) {
+          measure(idx, d);
+          break;
+        }
+    }
   return 0;
 } catch (const std::exception& e) {
   fprintf(stderr, "%s\n", e.what());
